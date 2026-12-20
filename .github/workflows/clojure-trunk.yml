@@ -10,6 +10,14 @@ jobs:
   build:
     runs-on: ubuntu-latest
 
+    strategy:
+      fail-fast: false
+      matrix:
+        # 11 is the oldest LTS that can load the --release 9 classes
+        java: [ '11', '21' ]
+
+    name: build (Java ${{ matrix.java }})
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -18,7 +26,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '21'
+          java-version: ${{ matrix.java }}
 
       - name: Install Leiningen
         run: |

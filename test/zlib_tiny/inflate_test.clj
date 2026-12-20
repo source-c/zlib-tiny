@@ -2,8 +2,7 @@
   (:require [clojure.test :refer :all]
             [zlib-tiny.core :refer :all])
   (:import (java.util.zip Deflater DeflaterInputStream)
-           (java.io ByteArrayInputStream ByteArrayOutputStream)
-           (org.apache.commons.io IOUtils)))
+           (java.io ByteArrayInputStream)))
 
 (def test-string "The quick brown fox jumps over the lazy dog")
 
@@ -12,7 +11,7 @@
   [^bytes b]
   (let [deflater (Deflater. Deflater/DEFAULT_COMPRESSION true)] ; true = nowrap (raw)
     (try
-      (IOUtils/toByteArray (DeflaterInputStream. (ByteArrayInputStream. b) deflater))
+      (force-byte-array (DeflaterInputStream. (ByteArrayInputStream. b) deflater))
       (finally
         (.end deflater)))))
 
@@ -21,7 +20,7 @@
   [^bytes b]
   (let [deflater (Deflater.)] ; default = wrapped
     (try
-      (IOUtils/toByteArray (DeflaterInputStream. (ByteArrayInputStream. b) deflater))
+      (force-byte-array (DeflaterInputStream. (ByteArrayInputStream. b) deflater))
       (finally
         (.end deflater)))))
 
