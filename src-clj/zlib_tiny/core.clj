@@ -8,9 +8,11 @@
                           ZipException
                           CRC32
                           Adler32)
-           (zlib_tiny CRC32C CRC64)
-           (org.apache.commons.io IOUtils)
+           (zlib_tiny CRC32C CRC64
+                      OwnedInflaterInputStream
+                      OwnedDeflaterInputStream)
            (java.security MessageDigest)
+           (java.util ArrayList)
            (java.io ByteArrayInputStream
                     ByteArrayOutputStream
                     BufferedInputStream
@@ -18,16 +20,76 @@
 
 (def ^:private ^:const STREAM_MARK_LIMIT 512)
 (def ^:private ^:const DEFAULT_BUFFER_SIZE 8192)
+;; read-all doubles its chunks up to this size, which bounds the memory that
+;; can be allocated but left unused
+(def ^:private ^:const MAX_CHUNK_SIZE 1048576)
 
 (def ^:private ^ThreadLocal buffer-pool
   (proxy [ThreadLocal] []
     (initialValue []
       (byte-array DEFAULT_BUFFER_SIZE))))
 
-(defn- get-buffer 
+(defn- get-buffer
   "Gets a reusable buffer from the thread-local pool"
   []
   (.get buffer-pool))
+
+(defn- read-all
+  "Reads the stream to its end and returns everything as a byte array.
+   Does not close the stream."
+  ^bytes [^InputStream in]
+  ;; Same scheme as commons-io's toByteArray: the data is collected in chunks
+  ;; that are never reallocated, then copied once into an array of the exact
+  ;; size. The stream reads straight into the chunks, so there is no scratch
+  ;; buffer either.
+  ;; The chunks are private, not the thread-local buffer: the stream is
+  ;; caller-supplied and its read may call back into this library on the same
+  ;; thread, which would overwrite a shared buffer while it is being filled.
+  (let [full (ArrayList.)]
+    (loop [^bytes chunk (byte-array DEFAULT_BUFFER_SIZE)
+           pos 0
+           total 0]
+      (let [size (alength chunk)
+            n (.read in chunk pos (- size pos))]
+        (if (neg? n)
+          (let [out (byte-array total)
+                tail (loop [i 0 off 0]
+                       (if (< i (.size full))
+                         (let [^bytes c (.get full i)]
+                           (System/arraycopy c 0 out off (alength c))
+                           (recur (inc i) (+ off (alength c))))
+                         off))]
+            (System/arraycopy chunk 0 out tail pos)
+            out)
+          (let [pos (+ pos n)
+                total (+ total n)]
+            (if (< pos size)
+              (recur chunk pos total)
+              (do (.add full chunk)
+                  (recur (byte-array (min MAX_CHUNK_SIZE (* 2 size))) 0 total)))))))))
+
+(defn- auto-inflater-stream
+  "Returns an InflaterInputStream over the given stream, detecting whether the
+   data is zlib-wrapped or raw deflate. Closing the returned stream releases
+   its Inflater in both cases."
+  ^InflaterInputStream [^InputStream input-stream]
+  ;; This weirdness is because we don't know about what kind of deflation
+  ;; sender using, so we try one way, then if that doesn't work, reset and
+  ;; try the other way
+  (let [stream (BufferedInputStream. input-stream)
+        _ (.mark stream STREAM_MARK_LIMIT)
+        probe-inflater (Inflater.)
+        readable? (try
+                    (.read (InflaterInputStream. stream probe-inflater))
+                    true
+                    (catch ZipException _ false)
+                    (finally (.end probe-inflater)))]
+    (.reset stream)
+    (if readable?
+      ;; the stream creates this Inflater itself and ends it on close
+      (InflaterInputStream. stream)
+      ;; a supplied Inflater is not ended by the JDK stream, so own it
+      (OwnedInflaterInputStream. stream (Inflater. true)))))
 
 (defn str->bytes
   "Returns the encoding's bytes corresponding to the given string. If no
@@ -49,7 +111,8 @@
       (instance? InputStream b)
       (GZIPInputStream. b)
       :else
-      (IOUtils/toByteArray (GZIPInputStream. (ByteArrayInputStream. b))))))
+      (with-open [in (GZIPInputStream. (ByteArrayInputStream. b))]
+        (read-all in)))))
 
 (defn gzip
   "Returns a gzip'd version of the given byte array."
@@ -71,43 +134,31 @@
   "force b as byte array if it is an InputStream, also close the stream"
   ^bytes [b]
   (if (instance? InputStream b)
-    (try (IOUtils/toByteArray ^InputStream b)
+    (try (read-all b)
          (finally (.close ^InputStream b)))
     b))
 
 (defn inflate
-  "Returns a zlib inflate'd version of the given byte array or InputStream."
+  "Returns a zlib inflate'd version of the given byte array or InputStream.
+   The result is an InputStream; close it (or pass it to force-byte-array)
+   to release its native resources."
   [b]
   (when b
-    ;; This weirdness is because we don't know about what kind of deflation
-    ;; sender using, so we try one way, then if that doesn't work, reset and
-    ;; try the other way
-    (let [stream (BufferedInputStream. (if (instance? InputStream b)
-                                         b
-                                         (ByteArrayInputStream. b)))
-          _ (.mark stream STREAM_MARK_LIMIT)
-          probe-inflater (Inflater.)
-          readable? (try
-                      (.read (InflaterInputStream. stream probe-inflater))
-                      true
-                      (catch ZipException _ false)
-                      (finally (.end probe-inflater)))]
-      (.reset stream)
-      (if readable?
-        (InflaterInputStream. stream)
-        (InflaterInputStream. stream (Inflater. true))))))
+    (auto-inflater-stream (if (instance? InputStream b)
+                            b
+                            (ByteArrayInputStream. b)))))
 
 (defn deflate
   "Returns deflate'd version of the given byte array."
   ([b]
    (when b
-     (IOUtils/toByteArray (DeflaterInputStream. (ByteArrayInputStream. b)))))
+     (with-open [in (DeflaterInputStream. (ByteArrayInputStream. b))]
+       (read-all in))))
   ([b level]
-   (let [deflater (Deflater. level)
-         ba (IOUtils/toByteArray (DeflaterInputStream. (ByteArrayInputStream. b)
-                                                       deflater))]
-     (.end deflater)
-     ba)))
+   (when b
+     (with-open [in (OwnedDeflaterInputStream. (ByteArrayInputStream. b)
+                                               (Deflater. level))]
+       (read-all in)))))
 
 (comment "ZLib Example"
          (bytes->str (force-byte-array (inflate (deflate (str->bytes "test it!"))))))
@@ -171,28 +222,19 @@
 
 (defn deflate-stream
   "Returns a DeflaterInputStream for streaming deflation.
-   Useful for large files that shouldn't be loaded entirely into memory."
+   Useful for large files that shouldn't be loaded entirely into memory.
+   Closing the returned stream releases its Deflater."
   ([^InputStream input-stream]
    (DeflaterInputStream. input-stream))
   ([^InputStream input-stream level]
-   (DeflaterInputStream. input-stream (Deflater. level))))
+   (OwnedDeflaterInputStream. input-stream (Deflater. level))))
 
 (defn inflate-stream
   "Returns an InflaterInputStream for streaming inflation.
-   Useful for large files that shouldn't be loaded entirely into memory."
+   Useful for large files that shouldn't be loaded entirely into memory.
+   Closing the returned stream releases its Inflater."
   [^InputStream input-stream]
-  (let [stream (BufferedInputStream. input-stream)
-        _ (.mark stream STREAM_MARK_LIMIT)
-        probe-inflater (Inflater.)
-        readable? (try
-                    (.read (InflaterInputStream. stream probe-inflater))
-                    true
-                    (catch ZipException _ false)
-                    (finally (.end probe-inflater)))]
-    (.reset stream)
-    (if readable?
-      (InflaterInputStream. stream)
-      (InflaterInputStream. stream (Inflater. true)))))
+  (auto-inflater-stream input-stream))
 
 (defn gzip-stream
   "Returns a GZIPOutputStream for streaming gzip compression.
@@ -213,7 +255,8 @@
 
 (defn copy-compress
   "Copies data from input-stream to output-stream with compression.
-   Returns the number of bytes written."
+   Returns the number of uncompressed bytes read from input-stream.
+   Closes the compressing stream, and with it output-stream."
   ^long [^InputStream input-stream ^java.io.OutputStream output-stream compress-fn]
   (let [^java.io.OutputStream compressed-stream (compress-fn output-stream)
         ^bytes buffer (get-buffer)]
@@ -230,7 +273,8 @@
 
 (defn copy-decompress
   "Copies data from input-stream to output-stream with decompression.
-   Returns the number of bytes written."
+   Returns the number of decompressed bytes written to output-stream.
+   Closes the decompressing stream, and with it input-stream."
   ^long [^InputStream input-stream ^java.io.OutputStream output-stream decompress-fn]
   (let [^InputStream decompressed-stream (decompress-fn input-stream)
         ^bytes buffer (get-buffer)]

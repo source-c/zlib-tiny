@@ -17,10 +17,18 @@ Add the following to your http://github.com/technomancy/leiningen[Leiningen's] `
 
 [source,clojure]
 ----
-[net.tbt-post/zlib-tiny "0.6.0"]
+[net.tbt-post/zlib-tiny "0.7.0"]
 ----
 
-CAUTION: From version v0.3.2 and upward the library may require Java class versions 53.0 and newer (J11+), thus if in your needs is to use it with some of Java 1.8, and the library build is not compatible with your version of Java, please switch back to older (0.2.x) version of the library (if your project not requires fresh features) or try to rebuild the library locally. We are doing our best to keep the library backward compatible with older Java versions, but unfortunately can not guaranty complete compatibility with wide range of java builds.
+CAUTION: From version v0.3.2 and upward the library may require Java class versions 53.0 and newer (J9+), thus if in your needs is to use it with some of Java 1.8, and the library build is not compatible with your version of Java, please switch back to older (0.2.x) version of the library (if your project not requires fresh features) or try to rebuild the library locally. We are doing our best to keep the library backward compatible with older Java versions, but unfortunately can not guaranty complete compatibility with wide range of java builds.
+
+The library has no dependencies besides Clojure itself (since v0.7.0 `commons-io` is no longer pulled in, so declare it yourself if your project relied on getting it transitively).
+
+[source,clojure]
+----
+(require '[zlib-tiny.core :refer :all]
+         '[zlib-tiny.utils :refer [hexlify unhexlify]])
+----
 
 === Compress
 
@@ -42,7 +50,13 @@ CAUTION: From version v0.3.2 and upward the library may require Java class versi
     inflate
     force-byte-array
     bytes->str)
+
+;; with a compression level (0-9)
+(deflate (str->bytes "test it!") 9)
 ----
+
+`inflate` accepts a byte array or an `InputStream`, detects both zlib-wrapped and raw deflate data, and returns an `InputStream`.
+Close it (or pass it to `force-byte-array`, which does) to release its native resources.
 
 ==== GZip
 
@@ -82,10 +96,17 @@ CAUTION: From version v0.3.2 and upward the library may require Java class versi
 
 [source,clojure]
 ----
-;; CRC64 example
+;; CRC64 example (CRC-64/XZ)
 (crc64 (.getBytes "123456789"))
 => -7395533204333446662
+
+;; the value is a signed long; as unsigned hex:
+(Long/toHexString (crc64 (.getBytes "123456789")))
+=> "995dc9bbdf1939fa"
 ----
+
+`zlib_tiny.CRC32C` and `zlib_tiny.CRC64` both implement `java.util.zip.Checksum` and can be used directly for incremental updates.
+`(crc32c-accelerated?)` tells whether CRC32C is delegated to the JDK implementation or computed by the built-in software fallback.
 
 ==== Alternatives
 
@@ -121,9 +142,19 @@ For processing large files without loading them entirely into memory:
             compressed (z/deflate-stream input)]
   ;; Process compressed stream
   )
+
+;; The same for decompression; wrapped and raw deflate are both detected
+(with-open [input (io/input-stream "data.deflate")
+            plain (z/inflate-stream input)]
+  ;; Process decompressed stream
+  )
 ----
 
-==== Digests
+`copy-compress` returns the number of uncompressed bytes read, `copy-decompress` the number of decompressed bytes written.
+Both close the stream they copy through, and with it the underlying one.
+Streams returned by `deflate-stream`, `inflate-stream`, `gzip-stream` and `gunzip-stream` release their native resources when closed.
+
+=== Digests
 
 [source,shell]
 ----
@@ -157,6 +188,19 @@ $ echo -n 'test it!' | shasum -a 512
 => "15353093ef47d2eadefc55d7bc641b6f1150e0b28a609d2368394748091f20b9125e98fe0603b2fbe57f9d65a9b286a8d0dbf70e8f597525051b6f9220e9b61f"
 ----
 
+=== Hex helpers
+
+[source,clojure]
+----
+(hexlify (.getBytes "123456789"))
+=> "313233343536373839"
+
+(bytes->str (unhexlify "313233343536373839"))
+=> "123456789"
+----
+
+NOTE: Since v0.7.0 `unhexlify` throws `NumberFormatException` (an `IllegalArgumentException`) for a string with an odd number of characters (it used to drop the last one silently). Leading and trailing whitespace, such as a line ending, is ignored. The signed pairs older versions accepted still work (`"+f"` is `0x0f`, `"-f"` is `0xf1`), and `hexlify` still formats anything that is not a byte array element by element.
+
 == Test
 
 [source,text]
@@ -179,11 +223,19 @@ CRC64 checks:
 
 lein test zlib-tiny.compress
 
+lein test zlib-tiny.crc64-test
+
+lein test zlib-tiny.inflate-test
+
 lein test zlib-tiny.performance
 ...
 
-Ran 4 tests containing 14 assertions.
-...
+lein test zlib-tiny.resources-test
+
+lein test zlib-tiny.utils-test
+
+Ran 22 tests containing 2269 assertions.
+0 failures, 0 errors.
 ----
 
 == Manual Build
@@ -195,7 +247,7 @@ $ lein install
 
 == License
 
-Copyright © 2017-2025
+Copyright © 2017-2026
 
 Distributed under the http://www.apache.org/licenses/LICENSE-2.0[Apache License v 2.0]
 
